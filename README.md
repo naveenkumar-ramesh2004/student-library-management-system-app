@@ -147,7 +147,164 @@ protected void onCreate() {
 
 ---
 
-## 🛠️ Upcoming Milestones (Day 2+)
-- [ ] Create Spring Data JPA Repositories (`StudentRepository`, `CardRepository`, `BookRepository`, `TransactionRepository`).
-- [ ] Build Service Layer with Business Logic (Card expiry check, 1-book limit, stock updates, fine calculation).
-- [ ] Expose REST APIs via Controllers and test with Postman.
+# 📚 Day 2: Business Logic, JPA Queries, Penalties & Production Internals
+
+> **Quick Revision Guide** — Visual notes covering everything deeply debugged, understood, and implemented in the `Transaction` & `Card` modules.
+
+---
+
+## 1. Dependency Injection & The `@NoArgsConstructor` Trap
+
+When Spring creates a `@Service` bean, it looks at the constructors to inject dependencies.
+
+```text
+❌ BROKEN (@NoArgsConstructor present)        ✅ WORKING (Single Constructor)
+┌────────────────────────────────────┐        ┌────────────────────────────────────┐
+│ @Service                           │        │ @Service                           │
+│ @NoArgsConstructor  <-- TRAP!      │        │ public class TransactionService {  │
+│ public class TransactionService {  │        │   private final Repo repo;         │
+│   // Spring calls empty ()         │        │   private final CardService card;  │
+│   // repo, card, book = NULL 💥    │        │   private final BookService book;  │
+│ }                                  │        │   // Spring injects all 3 ✅       │
+└────────────────────────────────────┘        └────────────────────────────────────┘
+```
+
+**Rule of Thumb:** Never put `@NoArgsConstructor` or `@Data` on a `@Service` class. Use a single constructor with all required dependencies.
+
+---
+
+## 2. Transaction Flow & Edge-Case Validation (`BORROW` vs `RETURN`)
+
+Every loophole caught and fixed in `TransactionService.addTransaction()`:
+
+```text
+                        [ Incoming Request ]
+                                 │
+              ┌──────────────────┴──────────────────┐
+              ▼                                     ▼
+     Card & Expiry Check                       Book Check
+  • card == null? ❌                        • book == null? ❌
+  • now.isAfter(expiry)? ❌                 (Do NOT check stock <= 0 here!
+    (NOT isBefore!)                          Zero-stock books must still
+              │                              be allowed to RETURN!)
+              └──────────────────┬──────────────────┘
+                                 │
+         ┌───────────────────────┼───────────────────────┐
+         ▼                       ▼                       ▼
+     [ BORROW ]              [ RETURN ]              [ OTHER / NULL ]
+  • hasActiveBook? ❌     • !hasActiveBook? ❌       • Block with
+  • penalty > 0? ❌       • Wrong book ID? ❌          else-if! ❌
+  • copies <= 0? ❌         (Checked via JPA)        (Never use blind
+  ─────────────────       • Late? Add ₹10/day          else for RETURN)
+  ✅ active = true        ─────────────────
+  ✅ copies - 1           ✅ active = false
+                          ✅ copies + 1
+```
+
+---
+
+## 3. Spring Data JPA Derived Query Method (Deep Dive)
+
+**Problem Solved:** How to verify if a student is returning the *exact* book they borrowed—**without altering the `Card` table schema**.
+
+```java
+Transaction findTopByCardIdOrderByIdDesc(Integer cardId);
+```
+
+### Anatomy of the Method Name
+```text
+ find    Top      By      CardId         OrderBy     Id      Desc
+  │       │        │         │              │         │        │
+SELECT  LIMIT 1  WHERE   card_id = ?     ORDER BY    id      DESC
+```
+
+### 4 Golden Rules Learned
+| Rule | Example | Why It Matters |
+| :--- | :--- | :--- |
+| **1. Strict CamelCase** | `CardId` & `OrderByIdDesc` ✅<br>`cardId` & `OrderByidDesc` ❌ | Spring splits keywords on **Capital Letters**. Lowercase `id` makes Spring look for a field named `orderByidDesc` and crash! |
+| **2. Direct vs Nested Fields** | `OrderByIdDesc` (Direct)<br>`ByCardId` (Nested) | Inside `TransactionRepository`, `id` belongs directly to `Transaction`. `card.id` is nested inside the `card` object. |
+| **3. Positional Mapping** | `ByCardId(...)` $\leftarrow$ 1st arg | Conditions after `By` map strictly **left-to-right** to method parameters. |
+| **4. Why `ORDER BY id DESC`?** | 1 Card $\rightarrow$ Many Rows | Even though `transaction.id` is unique, one `card_id` has multiple history rows. Sorting `DESC` + `Top` guarantees the **latest** `BORROW` row. |
+
+---
+
+## 4. Database Consistency with `@Transactional`
+
+`addTransaction()` performs **3 separate DB writes**. Without `@Transactional`, a crash at Step 3 leaves the DB corrupted.
+
+```text
+  @Transactional (All-or-Nothing Atomic Unit)
+ ┌─────────────────────────────────────────────┐
+ │  1. cardService.save(card)                  │
+ │  2. bookService.save(book)                  │──▶ All succeed?  ──▶ ✅ COMMIT
+ │  3. transactionRepository.save(transaction) │──▶ Any Exception? ──▶ 🔄 ROLLBACK ALL
+ └─────────────────────────────────────────────┘
+```
+
+---
+
+## 5. Penalty System & Hibernate Entity Rules
+
+### A. Entity Defaults & `@Builder` Trap (`Card.java`)
+* **Java Initialization > `columnDefinition`:** Use `private Integer penalty = 0;` instead of `columnDefinition = "INT DEFAULT 0"` so Hibernate never sends `NULL` in `INSERT`.
+* **Lombok `@Builder` + Hibernate Checklist:**
+  ```java
+  @Builder
+  @NoArgsConstructor  // ✅ Mandatory for Hibernate to instantiate entities
+  @AllArgsConstructor // ✅ Mandatory when combining @Builder + @NoArgsConstructor
+  @Entity
+  public class Card {
+      @Builder.Default // ✅ Keeps default value 0 when using Card.builder()
+      private Integer penalty = 0;
+  }
+  ```
+
+### B. Penalty Calculation (`₹10 / day`)
+```text
+  Borrow Due Date: Dec 02     Return Date: Dec 05
+  ChronoUnit.DAYS.between(dueDate, today) = 3 days
+  Fine = 3 × ₹10 = ₹30  ──▶  card.setPenalty(card.getPenalty() + 30)
+```
+
+---
+
+## 6. Real-World Spring & Jackson Gotchas Debugged
+
+### 1. `@PathVariable` vs `@RequestParam`
+| URL Style | Controller Annotation |
+| :--- | :--- |
+| `PATCH /api/card/rePayCardPenaltyAmount/2` | `@PatchMapping("/rePayCardPenaltyAmount/{id}")` + **`@PathVariable Integer id`** |
+| `PATCH /api/card/rePayCardPenaltyAmount?id=2` | `@PatchMapping("/rePayCardPenaltyAmount")` + **`@RequestParam Integer id`** |
+
+### 2. Why Misspelled JSON (`"payPanalty": 30`) Didn't Throw an Error
+* By default, Spring Boot sets **`FAIL_ON_UNKNOWN_PROPERTIES = false`** in Jackson.
+* Jackson ignores unknown keys (`payPanalty`) and leaves `payPenalty` as **`null`**.
+* **Fix:** Enable `spring.jackson.deserialization.fail-on-unknown-properties=true` (or validate `!= null`).
+
+### 3. Lombok `@Builder` Trap in `if-else`
+```text
+❌ WRONG (Creates & throws away a separate builder)
+if (late) { TransactionResponseDto.builder().penalty("30"); } // Lost!
+return TransactionResponseDto.builder().message("Success").build(); // penalty = null!
+
+✅ RIGHT (Store in a variable, build ONCE at the end)
+String penaltyMsg = "No penalty.";
+if (late) { penaltyMsg = "Penalty is 30"; }
+return TransactionResponseDto.builder().penalty(penaltyMsg).message("Success").build();
+```
+
+---
+
+## 7. Live Server Internals: Does One User's Error Crash the App for Everyone?
+
+Spring Boot's embedded **Tomcat** uses a **Thread-per-Request** model.
+
+```text
+                    ┌──▶ Thread-1 (User A) ──▶ NullPointerException 💥 ──▶ 500 Error (User A ONLY)
+ [ Live Server ] ───┼──▶ Thread-2 (User B) ──▶ 200 OK ✅ (Unaffected)
+                    └──▶ Thread-3 (User C) ──▶ 200 OK ✅ (Unaffected)
+```
+
+* **Normal Exceptions (`NullPointerException`, `RuntimeException`):** Only kill that single user's thread. Other users stay online.
+* **What DOES crash the whole server?** `OutOfMemoryError` (RAM full), `StackOverflowError` (Infinite JSON recursion without `@JsonIgnore`), or DB going down.
+* **Production Best Practice:** Use `@RestControllerAdvice` (Global Exception Handler) to return clean error messages without exposing stack traces.

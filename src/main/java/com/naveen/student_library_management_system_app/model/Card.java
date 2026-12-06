@@ -2,13 +2,17 @@ package com.naveen.student_library_management_system_app.model;
 
 
 import jakarta.persistence.*;
-import org.hibernate.annotations.CreationTimestamp;
+import lombok.*;
 
 import java.time.LocalDate;
-import java.util.Date;
 import java.util.List;
 
+@Builder
 @Entity
+@Setter
+@Getter
+@AllArgsConstructor
+@NoArgsConstructor
 public class Card {
 
     @Id
@@ -22,8 +26,13 @@ public class Card {
     @Column(nullable = false)
     private LocalDate expiryDate;
 
-    @Column(nullable = false, columnDefinition = "BOOLEAN DEFAULT FALSE")
-    private Boolean hasActiveBook;
+    @Column(nullable = false)
+    @Builder.Default
+    private Integer penalty=0;
+
+    @Column(nullable = false)
+    @Builder.Default
+    private Boolean hasActiveBook=false;
 
     @JoinColumn(name = "student_id")
     @OneToOne

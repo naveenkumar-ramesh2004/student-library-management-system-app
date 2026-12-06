@@ -3,11 +3,14 @@ package com.naveen.student_library_management_system_app.model;
 
 import com.naveen.student_library_management_system_app.enums.TransactionType;
 import jakarta.persistence.*;
-
+import lombok.Getter;
+import lombok.Setter;
 import java.time.LocalDate;
-import java.util.Date;
 
 @Entity
+@Setter
+@Getter
+
 public class Transaction {
 
     @Id
@@ -17,7 +20,6 @@ public class Transaction {
     @Column(nullable = false)
     private LocalDate transactionDate;
 
-    @Column(nullable = false)
     private LocalDate dueDate;
 
     @Enumerated(EnumType.STRING)
@@ -34,6 +36,11 @@ public class Transaction {
     @PrePersist
     private void beforeSave(){
         this.transactionDate= LocalDate.now();
-        this.dueDate=this.transactionDate.plusDays(7);
+        if(this.transactionType==TransactionType.BORROW) {
+            this.dueDate = this.transactionDate.plusDays(7);
+        }
+        else{
+            this.dueDate=null;
+        }
     }
 }
