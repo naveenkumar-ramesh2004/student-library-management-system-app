@@ -5,19 +5,15 @@ import com.naveen.student_library_management_system_app.RequestDto.StudentReques
 import com.naveen.student_library_management_system_app.ResponseDto.StudentResponseDto;
 import com.naveen.student_library_management_system_app.model.Student;
 import com.naveen.student_library_management_system_app.service.StudentService;
-import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.*;
 
 @RestController
 @RequestMapping("/api/student")
 public class StudentController {
 
-    private StudentService studentService;
+    final private StudentService studentService;
 
     StudentController(StudentService studentService){
         this.studentService=studentService;
@@ -28,5 +24,10 @@ public class StudentController {
         return ResponseEntity
                 .status(HttpStatus.CREATED)
                 .body(studentService.addStudent(studentRequestDto));
+    }
+
+    @DeleteMapping("/deleate/{id}")
+    private Student deleate(@PathVariable Integer id){
+        return studentService.deleteStudent(id);
     }
 }

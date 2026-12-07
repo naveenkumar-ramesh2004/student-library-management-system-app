@@ -1,6 +1,7 @@
 package com.naveen.student_library_management_system_app.model;
 
 
+import com.fasterxml.jackson.annotation.JsonBackReference;
 import com.naveen.student_library_management_system_app.enums.TransactionType;
 import jakarta.persistence.*;
 import lombok.Getter;
@@ -27,10 +28,12 @@ public class Transaction {
 
     @JoinColumn(name = "card_id")
     @ManyToOne
+    @JsonBackReference
     private Card card;
 
     @JoinColumn(name = "book_id")
     @ManyToOne
+    @JsonBackReference
     private Book book;
 
     @PrePersist

@@ -54,4 +54,13 @@ public class CardService {
         cardRepository.save(card);
     }
 
+    public Card deleteCard(Integer id){
+        Card card = cardRepository.findById(id).orElse(null);
+        if(card!=null) {
+            cardRepository.deleteById(id);
+            return card;
+        }
+        return null;
+    }
+
 }

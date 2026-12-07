@@ -11,7 +11,7 @@ import org.springframework.stereotype.Service;
 @Service
 public class StudentService {
 
-    private StudentRepository studentRepository;
+    final private StudentRepository studentRepository;
 
     StudentService(StudentRepository studentRepository){
         this.studentRepository=studentRepository;
@@ -29,14 +29,23 @@ public class StudentService {
 
         student=studentRepository.save(student);
 
-        StudentResponseDto respond = StudentResponseDto.builder()
+         return StudentResponseDto.builder()
                 .name(student.getName())
                 .cardId(student.getCard().getId())
                 .hasActiveBook(student.getCard().getHasActiveBook())
                 .expiryDate(student.getCard().getExpiryDate())
                 .issueDate(student.getCard().getIssueDate())
                 .build();
-        return respond;
+
+    }
+
+    public Student deleteStudent(Integer id){
+        Student student = studentRepository.findById(id).orElse(null);
+        if(student!=null) {
+            studentRepository.deleteById(id);
+            return student;
+        }
+        return null;
     }
 
 

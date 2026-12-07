@@ -139,7 +139,7 @@ Instead of manually setting dates every time in the Service layer, JPA Lifecycle
 
 ```java
 @PrePersist
-protected void onCreate() {
+final protected void onCreate() {
     this.issueDate = LocalDate.now();
     this.expiryDate = this.issueDate.plusYears(1);
 }
@@ -308,3 +308,108 @@ Spring Boot's embedded **Tomcat** uses a **Thread-per-Request** model.
 * **Normal Exceptions (`NullPointerException`, `RuntimeException`):** Only kill that single user's thread. Other users stay online.
 * **What DOES crash the whole server?** `OutOfMemoryError` (RAM full), `StackOverflowError` (Infinite JSON recursion without `@JsonIgnore`), or DB going down.
 * **Production Best Practice:** Use `@RestControllerAdvice` (Global Exception Handler) to return clean error messages without exposing stack traces.
+
+# 📚 Day 3 (Dec 6, 2026): Lombok `@Builder` Internals, Jackson References & JPA Relationship Design
+
+> **Quick Revision Guide** — Visual notes covering everything deeply understood and verified through real-time debugging in the Student Library Management System.
+
+---
+
+## 1. Lombok `@Builder` & `@Builder.Default` (Behind the Scenes)
+
+### Why Default Values Become `null` Without `@Builder.Default`
+When you add `@Builder`, Lombok generates a separate inner `UserBuilder` class that copies your field names—**NOT** their initial values.
+
+```
+❌ WITHOUT @Builder.Default                  ✅ WITH @Builder.Default
+┌──────────────────────────────────┐         ┌──────────────────────────────────┐
+│ private String role = "USER";    │         │ @Builder.Default                 │
+│                                  │         │ private String role = "USER";    │
+│ User.builder().build();          │         │                                  │
+│   └─► new User(null) 💥          │         │ User.builder().build();          │
+│       ("USER" is overwritten!)   │         │   └─► role = "USER" ✅ (Fallback)│
+└──────────────────────────────────┘         │ User.builder().role("ADMIN")     │
+                                             │   └─► role = "ADMIN" ✅ (Override)│
+                                             └──────────────────────────────────┘
+```
+
+* **`@Builder.Default` vs `final`:** `final` locks a value forever. `@Builder.Default` is only a **backup/fallback value**—you can still override it via `.role("ADMIN")` or a setter later.
+* **Why `.build()` at the end?** `User.builder()` only gives you a temporary basket (`UserBuilder`). Calling `.build()` packs everything inside the basket and returns the actual `User` object.
+
+---
+
+## 2. `@Builder` + Constructors + `@Data` Rules
+
+| Annotation Combination | Result | Why? |
+| :--- | :--- | :--- |
+| `@Builder` alone | ✅ Works | Lombok auto-generates a package-private `AllArgsConstructor`. |
+| `@Builder` + `@NoArgsConstructor` | ❌ **Compile Error** | Adding `@NoArgsConstructor` stops Lombok from generating `AllArgsConstructor`, which `@Builder` needs internally. |
+| `@Builder` + `@NoArgsConstructor` + `@AllArgsConstructor` | ✅ **Best Practice** | Hibernate gets its required no-args constructor, and `@Builder` gets its all-args constructor. |
+| `@Data` alone | ⚠️ No Builder | `@Data` = `@Getter` + `@Setter` + `@ToString` + `@EqualsAndHashCode` + `@RequiredArgsConstructor`. **`@Builder` is NOT included**—add it separately. |
+
+---
+
+## 3. Breaking Infinite Loops: `@JsonManagedReference` & `@JsonBackReference`
+
+In bidirectional JPA entities (`Card` $\leftrightarrow$ `Transaction`), returning JSON causes a **`StackOverflowError`** because `Card` prints `Transaction`, which prints `Card`, forever.
+
+```
+Card (Parent - mappedBy)                      Transaction (Child - @JoinColumn)
+┌──────────────────────────────┐              ┌──────────────────────────────┐
+│ @OneToMany(mappedBy="card")  │   Prints     │ @ManyToOne                   │
+│ @JsonManagedReference        │ ───────────► │ @JoinColumn(name="card_id")  │
+│ List<Transaction> txList;    │              │ @JsonBackReference           │
+└──────────────────────────────┘              │ Card card;  // 🚫 SKIPPED!   │
+                                              └──────────────────────────────┘
+```
+
+### How It Actually Works
+* **Serialization (Java $\rightarrow$ JSON / `GET`):**
+  * Prints the `Card` and **every** `Transaction` in the list (`id: 1`, `id: 2`, `id: 3`...).
+  * Inside each `Transaction`, `@JsonBackReference` **skips the `card` field completely** so it never loops back to `Card`.
+* **Deserialization (JSON $\rightarrow$ Java / `POST` & `PUT`):**
+  * Both annotations work as a **pair** so Jackson automatically links the child's `card` reference back to the parent `Card` when receiving nested JSON.
+* **Multiple Bidirectional Relationships on One Entity:**
+  * If `Card` has two child lists (`Transaction` and `Reward`), give each pair a matching custom name so Jackson doesn't get confused:
+    * Parent: `@JsonManagedReference("card-tx")` $\leftrightarrow$ Child: `@JsonBackReference("card-tx")`
+    * Parent: `@JsonManagedReference("card-rewards")` $\leftrightarrow$ Child: `@JsonBackReference("card-rewards")`
+
+---
+
+## 4. JPA Relationships: Unidirectional vs Bidirectional (`@JoinColumn` & `mappedBy`)
+
+### What Each Annotation Actually Does
+* **`@ManyToOne` (Child / Owning Side):** By default, always creates a **Foreign Key column** inside the Child table (`Transaction`).
+* **`@JoinColumn(name = "card_id")`:** Works just like `@Column`, but for Foreign Keys—lets you customize the FK column name and constraints (`nullable = false`).
+* **`@OneToMany` WITHOUT `mappedBy` (Trap!):** Because a single row in `Card` cannot hold multiple `transaction_id` values, JPA falls back to creating an **unwanted 3rd Join Table (`card_transactions`)**.
+* **`@OneToMany(mappedBy = "card")` (Parent / Inverse Side):** Tells Hibernate: *"Do NOT create a new table or column. I am already mapped by the `card` field inside `Transaction`."*
+
+### Industry Decision Matrix
+
+| Setup | Child (`Transaction`) | Parent (`Card`) | DB Schema & JSON Behavior |
+| :--- | :--- | :--- | :--- |
+| **1. Unidirectional (90% Industry Default)** | `@ManyToOne` + `@JoinColumn` | ❌ **Nothing** (No `List<Transaction>`) | Cleanest! Only `card_id` FK in `Transaction`. **Zero infinite loops** (no Jackson annotations needed). |
+| **2. Bidirectional** | `@ManyToOne` + `@JoinColumn` | `@OneToMany(mappedBy = "card")` | Shares the same `card_id` FK. Use only when you need `CascadeType.ALL` or small child lists. Requires `@JsonManagedReference` / `@JsonBackReference`. |
+| **3. Broken Mapping (Avoid)** | `@ManyToOne` + `@JoinColumn` | `@OneToMany` (missing `mappedBy`) | 💥 Creates an unnecessary 3rd Join Table. |
+
+---
+
+## 5. `CascadeType.ALL` — When to Use vs When to Avoid
+
+Cascade always flows **Parent $\rightarrow$ Child** (never Child $\rightarrow$ Parent).
+
+```
+✅ USE CascadeType.ALL (Dependent / Weak Child)
+   Student ──► LibraryCard     (No Student = Card has no meaning → Delete both)
+   Order   ──► OrderItem       (No Order   = Items have no meaning → Delete both)
+
+❌ AVOID CascadeType.ALL (Independent / Master Entity)
+   Department ──► Student      (Deleting IT Dept must NOT wipe out 500 students!)
+   Author     ──► Book         (Deleting a Book must NOT delete the Author!)
+```
+
+* **Deleting in Unidirectional setups:** Since the Parent doesn't hold a child list, simply delete children first in the Service layer (faster bulk SQL delete):
+  ```java
+  transactionRepository.deleteByCardId(cardId);
+  cardRepository.deleteById(cardId);
+  ```

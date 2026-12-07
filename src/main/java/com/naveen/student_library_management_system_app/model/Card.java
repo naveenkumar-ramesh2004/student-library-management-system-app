@@ -1,6 +1,7 @@
 package com.naveen.student_library_management_system_app.model;
 
 
+import com.fasterxml.jackson.annotation.JsonBackReference;
 import jakarta.persistence.*;
 import lombok.*;
 
@@ -36,6 +37,7 @@ public class Card {
 
     @JoinColumn(name = "student_id")
     @OneToOne
+    @JsonBackReference
     private Student student;
 
 
