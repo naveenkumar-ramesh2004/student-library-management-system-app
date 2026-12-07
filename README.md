@@ -413,3 +413,137 @@ Cascade always flows **Parent $\rightarrow$ Child** (never Child $\rightarrow$ P
   transactionRepository.deleteByCardId(cardId);
   cardRepository.deleteById(cardId);
   ```
+  
+# 📚 Day 4 (Dec 8, 2026): Pagination, Java Streams, DTO Mapping & Native `@Query`
+
+> **Quick Revision Guide** — Visual notes covering Spring Data Pagination, Java 8 Streams & Collections, Hibernate ID migration traps, and custom Native SQL queries.
+
+---
+
+## 1. Spring Boot Pagination & Sorting (`Pageable` & `Page<T>`)
+
+Instead of fetching 1 Million rows at once (`findAll()`), Pagination fetches small chunks using SQL `LIMIT` and `OFFSET`.
+
+```
+Client Request:  GET /api/student/all?page=1&size=5&sort=name,asc
+                                        │      │       │
+           PageableHandlerMethodArgumentResolver (Spring Magic ✨)
+                                        │
+                                        ▼
+        SQL: SELECT * FROM student ORDER BY name ASC LIMIT 5 OFFSET 5;
+                                        │
+                                        ▼
+        ┌─────────────────── Page<StudentResponseDto> ───────────────────┐
+        │  content: [5 StudentResponseDto objects]                       │
+        │  totalElements: 100  |  totalPages: 20  |  number: 1           │
+        │  first: false        |  last: false                            │
+        └────────────────────────────────────────────────────────────────┘
+```
+
+### Key Rules to Remember
+* **0-Based Indexing:** `page=0` = 1st page (Records 1–10); `page=5` with `size=10` = Records 51–60.
+* **Built-in URL Keys (Order doesn't matter, Key name matters):**
+  * `page` (Default: `0`)
+  * `size` (Default: `20` — override via `@PageableDefault(size = 10)` or `application.properties`)
+  * `sort` (`fieldName,asc` or `fieldName,desc` — must match the **Java Entity field name**, not DB column name; otherwise throws `PropertyReferenceException`).
+* **DoS Protection (Unbounded Pagination):** Never blindly trust user `size=100000`. Always cap it:
+  ```properties
+  spring.data.web.pageable.default-page-size=10
+  spring.data.web.pageable.max-page-size=50
+  ```
+* **`@RequestParam` vs `@PathVariable`:**
+  * `@PathVariable` (`/students/5`) $\rightarrow$ Identifying a **specific resource** (ID = 5).
+  * `@RequestParam` (`/students?page=0&size=10`) $\rightarrow$ **Optional modifiers** (pagination, sorting, filtering).
+* **Manual `PageRequest` (When using separate `@RequestParam`):**
+  ```java
+  Sort sort = orderBy.equalsIgnoreCase("desc")
+          ? Sort.by(sortBy).descending()
+          : Sort.by(sortBy).ascending();
+  Pageable pageable = PageRequest.of(page, size, sort);
+  return studentRepository.findAll(pageable);
+  ```
+
+---
+
+## 2. Clean DTO Mapping: Static Factory Method + `page.map()`
+
+Avoid repeating `.builder()` boilerplate in every service method by placing a `static fromEntity()` method inside the Response DTO.
+
+```java
+public static StudentResponseDto fromEntity(Student student) {
+    return StudentResponseDto.builder()
+            .id(student.getId())
+            .name(student.getName())
+            .cardId(student.getCard() != null ? student.getCard().getId() : null)
+            .build();
+}
+```
+
+* **Why `static`?** At conversion time, you don't have a `StudentResponseDto` object yet—only a `Student` entity. Making it `static` lets you call `StudentResponseDto.fromEntity(student)` directly without creating a dummy empty object.
+* **Why doesn't `static` complain about non-static fields?** Because `fromEntity()` doesn't touch `this.id` directly—it calls `.builder()...build()`, which creates a **brand-new object** and sets fields on it.
+* **Method Reference (`::`) Shortcut:**
+  ```java
+  // Lambda form:
+  return studentPage.map(student -> StudentResponseDto.fromEntity(student));
+
+  // Method Reference shortcut (Exact same behavior):
+  return studentPage.map(StudentResponseDto::fromEntity);
+  ```
+
+---
+
+## 3. Java Streams: Why `Page` Has `.map()` Directly While `List` Needs `.stream()`
+
+```
+List<Student>  ──► .stream() ──► Stream<Student> ──► .map(...) ──► Stream<Dto> ──► .toList() ──► List<Dto>
+                   (Pipeline)                        (Intermediate)                (Terminal)
+
+Page<Student>  ──► .map(...) ──► Page<Dto>  (Preserves totalPages, totalElements, pageNumber! ✅)
+```
+
+| Type | How to Transform | Why? |
+| :--- | :--- | :--- |
+| `List<T>` / `Set<T>` | `list.stream().map(...).toList()` | Legacy Java 1.2 collections; `.stream()` is a `default` method in `Collection` interface (Java 8). |
+| `Page<T>` | `page.map(...)` | Spring Data built `.map()` directly into `Page` so pagination metadata isn't lost. |
+| `Optional<T>` | `optional.map(...)` | Java 8 container for 0 or 1 item; has `.map()` built-in. |
+
+### Stream Terminal Operations & List Mutability Trap
+
+| How List is Created | `add()` / `remove()` | `set()` (Modify value) | Notes |
+| :--- | :---: | :---: | :--- |
+| `new ArrayList<>()` | ✅ Yes | ✅ Yes | Fully modifiable. |
+| `List.of(10, 20)` / `stream.toList()` | ❌ Error | ❌ Error | **Immutable** (Java 9+ / 16+). `null` not allowed in `List.of()`. |
+| `Arrays.asList(arr)` | ❌ Error | ✅ Yes | **Fixed-size view** backed by the original array (changes reflect in both!). |
+| `stream.collect(Collectors.toList())` | ✅ Yes | ✅ Yes | Modifiable `ArrayList` (Use `Collectors.toCollection(ArrayList::new)` for guaranteed `ArrayList`). |
+| `new ArrayList<>(List.of(10, 20))` | ✅ Yes | ✅ Yes | Creates an independent modifiable copy. |
+
+---
+
+## 4. Hibernate ID Strategy Trap: `AUTO` $\rightarrow$ `IDENTITY`
+
+Switching an existing MySQL table from `GenerationType.AUTO` to `GenerationType.IDENTITY` causes:
+> 💥 `SQLException: Field 'id' doesn't have a default value`
+
+* **Why?** `AUTO` used a separate `student_seq` table and created `id` **without** `AUTO_INCREMENT`. Switching to `IDENTITY` makes Hibernate stop sending `id` in `INSERT`, expecting MySQL's `AUTO_INCREMENT` to generate it—and `ddl-auto=update` will **not** alter an existing primary key!
+* **Fix in MySQL:**
+  ```sql
+  ALTER TABLE student MODIFY id INT NOT NULL AUTO_INCREMENT;
+  DROP TABLE IF EXISTS student_seq;
+  ```
+
+---
+
+## 5. Custom Native SQL with `@Query` & `@Param`
+
+```java
+@Query(
+    value = "SELECT * FROM transaction WHERE transaction_type = 'BORROW' AND card_id = :cardId ORDER BY id DESC LIMIT 1",
+    nativeQuery = true
+)
+Optional<Transaction> findLatestBorrowTransaction(@Param("cardId") Integer cardId);
+```
+
+* **`value`:** Holds the actual query string (JPQL by default, or raw SQL if `nativeQuery = true`).
+* **`nativeQuery = true`:** Tells Spring Data JPA: *"Don't parse this as JPQL/Java class names—send this raw MySQL query directly to the database!"* (Required for MySQL-specific syntax like `LIMIT 1`).
+* **`:cardId` & `@Param("cardId")`:** Binds the Java method parameter to the named placeholder `:cardId` in the query.
+* **SQL Pitfall Fixed:** Never write `SELECT * ... GROUP BY card_id` (violates MySQL `ONLY_FULL_GROUP_BY`). For a single card's latest borrow, filter with `WHERE card_id = :cardId ORDER BY id DESC LIMIT 1`.

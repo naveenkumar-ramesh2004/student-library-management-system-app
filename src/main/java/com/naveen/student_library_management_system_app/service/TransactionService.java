@@ -67,8 +67,8 @@ public class TransactionService {
             book.setAvailableCopies(book.getAvailableCopies()-1);
         }
         else if(TransactionType.RETURN==transactionRequestDto.getTransactionType()) {
-            Transaction transaction=transactionRepository.findTopByCardIdOrderByIdDesc(card.getId());
-
+//            Transaction transaction=transactionRepository.findTopByCardIdOrderByIdDesc(card.getId());
+            Transaction transaction=transactionRepository.findLastBorrow(card.getId());
             if(card.getHasActiveBook()==false){
                 return "No active borrowed book found on this card to return."+failResponse;
             }

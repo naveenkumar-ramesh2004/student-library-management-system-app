@@ -6,6 +6,10 @@ import com.naveen.student_library_management_system_app.ResponseDto.StudentRespo
 import com.naveen.student_library_management_system_app.model.Card;
 import com.naveen.student_library_management_system_app.model.Student;
 import com.naveen.student_library_management_system_app.repository.StudentRepository;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 
 @Service
@@ -29,13 +33,7 @@ public class StudentService {
 
         student=studentRepository.save(student);
 
-         return StudentResponseDto.builder()
-                .name(student.getName())
-                .cardId(student.getCard().getId())
-                .hasActiveBook(student.getCard().getHasActiveBook())
-                .expiryDate(student.getCard().getExpiryDate())
-                .issueDate(student.getCard().getIssueDate())
-                .build();
+         return StudentResponseDto.fromEntity(student);
 
     }
 
@@ -46,6 +44,11 @@ public class StudentService {
             return student;
         }
         return null;
+    }
+
+    public Page<StudentResponseDto> getAllStudentByPage(Pageable pageable){ 
+        Page<Student> studentPage = studentRepository.findAll(pageable);
+        return studentPage.map(student->StudentResponseDto.fromEntity(student));
     }
 
 

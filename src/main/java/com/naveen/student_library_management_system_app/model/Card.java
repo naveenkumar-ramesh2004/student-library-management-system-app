@@ -2,6 +2,7 @@ package com.naveen.student_library_management_system_app.model;
 
 
 import com.fasterxml.jackson.annotation.JsonBackReference;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.persistence.*;
 import lombok.*;
 
@@ -42,6 +43,7 @@ public class Card {
 
 
     @OneToMany(cascade = CascadeType.ALL,mappedBy = "card")
+    @JsonIgnore
     private List<Transaction> transaction;
 
     @PrePersist
