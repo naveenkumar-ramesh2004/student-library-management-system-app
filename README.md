@@ -547,3 +547,126 @@ Optional<Transaction> findLatestBorrowTransaction(@Param("cardId") Integer cardI
 * **`nativeQuery = true`:** Tells Spring Data JPA: *"Don't parse this as JPQL/Java class names—send this raw MySQL query directly to the database!"* (Required for MySQL-specific syntax like `LIMIT 1`).
 * **`:cardId` & `@Param("cardId")`:** Binds the Java method parameter to the named placeholder `:cardId` in the query.
 * **SQL Pitfall Fixed:** Never write `SELECT * ... GROUP BY card_id` (violates MySQL `ONLY_FULL_GROUP_BY`). For a single card's latest borrow, filter with `WHERE card_id = :cardId ORDER BY id DESC LIMIT 1`.
+  
+# 📚 Day 5 (Dec 9, 2026): Spring Boot AI Integration, `RestTemplate`, `ResponseEntity` & `JsonNode`
+
+> **Quick Revision Guide** — Visual notes covering external REST API integration (Google Gemini AI), request/response handling, Jackson `JsonNode`, and real-world Spring Boot traps debugged in `AIService` & `BookController`.
+
+## 1. External API Integration Architecture (`RestTemplate.exchange()`)
+
+Instead of calling Google Gemini from the browser (which exposes your API key), Spring Boot acts as a secure backend proxy.
+
+```
+[ Postman / Frontend ]
+         │  GET /api/book/ai-description/{id}   (API Key is 100% HIDDEN! 🔒)
+         ▼
+[ BookController ] ──► [ AIService ] ──► [ BookService ] (Fetch Book Name from MySQL)
+                             │
+                             │  POST https://generativelanguage.googleapis.com/.../gemini-3.5-flash-lite:generateContent?key=AIza...
+                             │  Headers: Content-Type: application/json
+                             │  Body:    { "contents": [ { "parts": [ { "text": "Prompt + BookName" } ] } ] }
+                             ▼
+                     [ Google Gemini API ]
+                             │
+                             │  ResponseEntity<JsonNode> (200 OK + Nested JSON)
+                             ▼
+                Extract text via JsonNode (.path() -> .asText())
+                             │
+                             ▼
+             Return Clean 2-3 Line Book Description ✅
+
+```
+
+### Key Takeaways on `RestTemplate` & Security
+
+* **One Method for Everything:** `restTemplate.exchange(url, HttpMethod.POST, entity, JsonNode.class)` handles `GET`, `POST`, `PUT`, and `DELETE`.
+
+* **Headers (`HttpHeaders`):**
+
+  * `POST`/`PUT` $\rightarrow$ Needs `Content-Type: application/json` (tells server we are sending JSON).
+
+  * `GET` $\rightarrow$ No body, so `HttpEntity` can be `null` unless `Authorization` / API Key header is required.
+
+* **API Key Security:** Never put API keys in Frontend (React/JS) or push `application.properties` to public GitHub. Passing `?key=` from Spring Boot over **HTTPS** is encrypted and invisible to the client browser.
+
+* **Spring Boot 4 / Framework 7.1 Note:** `RestTemplate` is now marked **deprecated** — `RestClient` (`RestClient.create()`) is the modern replacement!
+
+## 2. Building Nested JSON Cleanly (`Map.of()` & `List.of()`)
+
+Google Gemini expects a 3-layer schema (`contents` $\rightarrow$ `parts` $\rightarrow$ `text`) to support multi-turn chat history and multimodal inputs (text + images).
+
+```
+// Clean Java 9+ Static Factory Methods (No String escaping or .formatted() headaches!)
+Map<String, Object> requestBody = Map.of(
+    "contents", List.of(
+        Map.of("parts", List.of(
+            Map.of("text", prompt + book.getName())
+        ))
+    )
+);
+HttpEntity<Map<String, Object>> entity = new HttpEntity<>(requestBody, headers);
+
+```
+
+| Method | JSON Equivalent | Important Rule | 
+| ----- | ----- | ----- | 
+| `Map.of(k1, v1, k2, v2)` | `{ "k1": "v1", "k2": "v2" }` | Must always have **even** number of arguments (Key-Value pairs). Immutable. | 
+| `List.of(item1, item2)` | `[ item1, item2 ]` | Ordered JSON Array. Add multiple parts (e.g., Text + Image) separated by commas. | 
+| `HttpEntity<T>` | HTTP Request Parcel | `<T>` matches whatever body type you wrap (`<String>`, `<Map>`, `<Dto>`). | 
+
+## 3. Spring Boot Traps Caught & Fixed Today 🐛
+
+| Trap / Error | Why It Happened | Fix | 
+| ----- | ----- | ----- | 
+| **`?key=null` in URL** | `url = baseUrl + "?key=" + api` ran at **class instantiation**, *before* Spring injected `@Value`! | Keep `baseUrl` at class level; build `finalUrl = url + "?key=" + api` **inside the method**. | 
+| **`@Value` Compile Error** | IntelliJ auto-imported `lombok.Value` instead of Spring's `@Value`. | Import `org.springframework.beans.factory.annotation.Value`. | 
+| **`final` + `@Value` Error** | `final` fields must be assigned in the constructor, not after via field injection. | Remove `final` on `@Value` fields (or inject via constructor). | 
+| **Double-Wrapped Response** | Returning `ResponseEntity.ok(response)` wrapped a `ResponseEntity` inside another `ResponseEntity`. | Unwrap with `ResponseEntity.ok(response.getBody())`. | 
+| **Gemini `404 Not Found`** | `models/gemini-2.5-flash` was retired for new users. | Updated model endpoint to `models/gemini-3.5-flash-lite`. | 
+
+## 4. `ResponseEntity<T>` Deep Dive
+
+`ResponseEntity<T>` gives full control over **Status Code + Headers + Body**.
+
+```
+Strict Builder Order:
+ResponseEntity.status(HttpStatus.OK)   ──►   .header("App-Version", "1.0")   ──►   .body(data);
+        (1. Status / Shortcut)                 (2. Optional, chainable)             (3. Implicitly calls .build()!)
+
+```
+
+* **Shortcuts:** `ResponseEntity.ok(data)` is identical to `ResponseEntity.status(HttpStatus.OK).body(data)`. Other shortcuts: `.badRequest()`, `.notFound()`, `.noContent()`, `.created(uri)`.
+
+* **Why `.build()` is only needed without a body:** `.body(data)` internally finishes and returns the `ResponseEntity`. When sending no body (e.g., `ResponseEntity.notFound().build()`), you must call `.build()` manually.
+
+* **Reading an Incoming Response:** `response.getBody()`, `response.getStatusCode()`, `response.getHeaders()`.
+
+## 5. Parsing JSON: `Map`/`List` Casting vs `JsonNode` 🌳
+
+### Why `Map<String, Object>` Is Painful
+
+`Map.get("candidates")` returns a generic `Object` — Java's strict type safety forces ugly nested casting `((Map)((List)...))`, which easily throws `ClassCastException` or `NullPointerException`.
+
+### The Clean Solution: Jackson `JsonNode` (Peeling Layer by Layer)
+
+```
+// Swap Map.class -> JsonNode.class in restTemplate.exchange()
+String description = response.getBody()
+        .path("candidates").get(0)
+        .path("content")
+        .path("parts").get(0)
+        .path("text").asText();
+
+```
+
+| Method | Behavior When Key/Index Is Missing | Safe from NPE? | 
+| ----- | ----- | ----- | 
+| `.path("key")` | Returns a **`MissingNode`** (`node.isMissingNode() == true`) | ✅ Yes | 
+| `.get("key")` | Returns Java **`null`** (Must check `node == null`, NOT `node.isNull()`!) | ❌ No | 
+| `.get(5)` (on Array) | Returns Java **`null`** (Does **NOT** throw `IndexOutOfBoundsException`!) | ⚠️ Check `null` | 
+| `.isNull()` | Returns `true` **only** when JSON explicitly has `{"author": null}` | ✅ Yes (with `.path()`) | 
+| `.asText("default")` | Converts to `String` (or returns `"default"` if missing) | ✅ Yes | 
+| `.asInt(-1)` | Converts to `int`; returns `0` (or `-1` default) if text is `"abc"` — **no exception!** | ✅ Yes | 
+| `.has()`, `.isArray()`, `.size()` | Inspect structure & array length before reading | ✅ Yes | 
+
+*(IntelliJ Productivity Shortcuts learned: `.castvar` for auto-casting, `Ctrl + Alt + V` to extract variables, `Ctrl + Alt + L` to reformat code).*
